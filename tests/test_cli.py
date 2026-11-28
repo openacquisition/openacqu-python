@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from openacqu.calibration import RECORD_SIZE, format_unix, read_record
 from openacqu.chips.eeprom_24aa025e48 import EUI48_OFFSET, USER_MEMORY_SIZE, EEPROM24AA025E48
 from openacqu.chips.lp5817 import LP5817
 from openacqu.colors import INDICATOR_COLORS, indicator_pwm
 from openacqu.chips.fxl6408 import DEFAULT_ADDRESS as FXL_ADDR
-from openacqu.chips.mcp9600 import DEFAULT_ADDRESS as MCP_ADDR, EXPECTED_DEVICE_ID
+from openacqu.chips.mcp9600 import DEFAULT_ADDRESS as MCP_ADDR, EXPECTED_DEVICE_ID, MCP9600
 from openacqu.chips.sc18is606 import DEFAULT_ADDRESS as BRIDGE_ADDR
 from openacqu.cli import main
 from openacqu.product import ProductNumber
@@ -244,3 +245,178 @@ def test_cli_ph_configure_and_fields(capsys) -> None:
     info = capsys.readouterr().out
     assert "bridge:        0x28" in info
     assert "adc:           not configured" in info
+
+
+def _cal_clock(monkeypatch) -> dict[str, int]:
+    monkeypatch.setattr(EEPROM24AA025E48, "write_cycle_s", 0)
+    clock = {"t": 1_700_000_000}
+    monkeypatch.setattr("openacqu.cli.time.time", lambda: clock["t"])
+    return clock
+
+
+def test_cli_cal_points_are_stored_separately(capsys, monkeypatch) -> None:
+    clock = _cal_clock(monkeypatch)
+    bus = _bus_with_temp_probe()
+    bus.memory(0x50)[RECORD_SIZE] = 0x5A
+
+    assert main(["cal", "show"], bus=bus) == 0
+    assert capsys.readouterr().out.strip() == "status: uncalibrated"
+
+    assert main(["cal", "ice", "--reading", "1.875"], bus=bus) == 0
+    ice_out = capsys.readouterr().out
+    assert "ice: 1.8750 C" in ice_out
+    assert "true: 0.0000 C" in ice_out
+    assert "coefficients: incomplete (boiling point missing)" in ice_out
+    assert bus.memory(0x50)[RECORD_SIZE] == 0x5A
+
+    clock["t"] = 1_700_000_100
+    assert main(
+        ["cal", "boil", "--pressure", "101.325", "--reading", "100"],
+        bus=bus,
+    ) == 0
+    assert "offset:" in capsys.readouterr().out
+
+    assert main(["cal", "show"], bus=bus) == 0
+    shown = capsys.readouterr().out
+    assert "status: calibrated" in shown
+    assert f"ice: 1.8750 C true 0.0000 C at {format_unix(1_700_000_000)}" in shown
+    assert (
+        "boil: 100.0000 C true 100.0000 C pressure 101.325 kPa "
+        f"at {format_unix(1_700_000_100)}"
+    ) in shown
+    record = read_record(EEPROM24AA025E48(bus))
+    assert record is not None
+    assert record.ice_at == 1_700_000_000
+    assert record.boil_at == 1_700_000_100
+    assert record.coefficients_valid
+    assert bus.memory(0x50)[RECORD_SIZE] == 0x5A
+
+
+def test_cli_cal_boil_then_ice_preserves_pressure(capsys, monkeypatch) -> None:
+    _cal_clock(monkeypatch)
+    bus = _bus_with_temp_probe()
+    assert main(
+        ["cal", "boil", "--pressure", "101.3", "--reading", "99.993", "--true", "100"],
+        bus=bus,
+    ) == 0
+    assert "incomplete (ice point missing)" in capsys.readouterr().out
+    assert main(["cal", "ice", "--reading", "1.875"], bus=bus) == 0
+    record = read_record(EEPROM24AA025E48(bus))
+    assert record is not None
+    assert record.pressure_pa == 101_300
+    assert record.boil_true_mdeg == 100_000
+    assert record.ice_reading_mdeg == 1875
+    assert record.coefficients_valid
+
+
+def test_cli_cal_rejects_bad_reading_and_pressure(capsys, monkeypatch) -> None:
+    _cal_clock(monkeypatch)
+    bus = _bus_with_temp_probe()
+    assert main(["cal", "ice", "--reading", "1.875"], bus=bus) == 0
+    capsys.readouterr()
+    before = bytes(bus.memory(0x50)[:RECORD_SIZE])
+
+    assert main(["cal", "ice", "--reading", "22"], bus=bus) == 1
+    assert "pass --force" in capsys.readouterr().err
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == before
+
+    assert main(["cal", "ice", "--reading", "22", "--force"], bus=bus) == 1
+    captured = capsys.readouterr()
+    assert "replacing ice reading" in captured.out
+    assert "without --yes" in captured.err
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == before
+
+    assert main(["cal", "ice", "--reading", "22", "--force", "--yes"], bus=bus) == 0
+    capsys.readouterr()
+    assert read_record(EEPROM24AA025E48(bus)).ice_reading_mdeg == 22_000
+
+    assert main(["cal", "boil", "--pressure", "1013", "--reading", "100"], bus=bus) == 1
+    assert "30 to 110" in capsys.readouterr().err
+    assert main(
+        ["cal", "boil", "--pressure", "0", "--reading", "100", "--force"],
+        bus=bus,
+    ) == 1
+    assert "pressure must be > 0" in capsys.readouterr().err
+
+
+def test_cli_cal_short_span_and_open_circuit(capsys, monkeypatch) -> None:
+    _cal_clock(monkeypatch)
+    bus = _bus_with_temp_probe()
+    assert main(["cal", "ice", "--reading", "20", "--force"], bus=bus) == 0
+    capsys.readouterr()
+    before = bytes(bus.memory(0x50)[:RECORD_SIZE])
+    assert main(
+        ["cal", "boil", "--pressure", "101.325", "--reading", "20", "--force"],
+        bus=bus,
+    ) == 1
+    assert "equal" in capsys.readouterr().err
+    assert main(
+        ["cal", "boil", "--pressure", "101.325", "--reading", "28", "--force"],
+        bus=bus,
+    ) == 1
+    assert "10 C minimum" in capsys.readouterr().err
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == before
+
+    bus.memory(MCP_ADDR)[0x04] = 0x10
+    assert main(["cal", "ice"], bus=bus) == 1
+    assert "open" in capsys.readouterr().err
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == before
+
+
+def test_cli_cal_reads_thermocouple(capsys, monkeypatch) -> None:
+    _cal_clock(monkeypatch)
+    monkeypatch.setattr(MCP9600, "wait_for_temperature", lambda self, **kwargs: None)
+    bus = _bus_with_temp_probe()
+    bus.memory(MCP_ADDR)[0x00:0x02] = bytes([0x00, 0x1E])  # 1.875 C
+    bus.memory(MCP_ADDR)[0x04] = 0x40
+    assert main(["cal", "ice"], bus=bus) == 0
+    assert "ice: 1.8750 C" in capsys.readouterr().out
+
+
+def test_cli_cal_clear_and_corrupt(capsys, monkeypatch) -> None:
+    _cal_clock(monkeypatch)
+    bus = _bus_with_temp_probe()
+    bus.memory(0x50)[RECORD_SIZE] = 0x5A
+    assert main(["cal", "ice", "--reading", "1.875"], bus=bus) == 0
+    capsys.readouterr()
+
+    raw = bytearray(bus.memory(0x50)[:RECORD_SIZE])
+    raw[8] ^= 0xFF
+    bus.memory(0x50)[:RECORD_SIZE] = raw
+    assert main(["cal", "show"], bus=bus) == 1
+    assert "cal clear" in capsys.readouterr().err
+    assert main(["cal", "ice", "--reading", "1.875"], bus=bus) == 1
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == bytes(raw)
+
+    assert main(["cal", "clear"], bus=bus) == 1
+    assert "without --yes" in capsys.readouterr().err
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == bytes(raw)
+
+    assert main(["cal", "clear", "--yes"], bus=bus) == 0
+    assert "erased" in capsys.readouterr().out
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == bytes([0xFF]) * RECORD_SIZE
+    assert bus.memory(0x50)[RECORD_SIZE] == 0x5A
+    assert main(["cal", "show"], bus=bus) == 0
+    assert capsys.readouterr().out.strip() == "status: uncalibrated"
+
+
+def test_cli_cal_replace_prompt_abort(capsys, monkeypatch) -> None:
+    _cal_clock(monkeypatch)
+
+    class _Stdin:
+        def isatty(self) -> bool:
+            return True
+
+        def readline(self, *args: object) -> str:
+            return "no\n"
+
+    monkeypatch.setattr("openacqu.cli.sys.stdin", _Stdin())
+    bus = _bus_with_temp_probe()
+    assert main(["cal", "ice", "--reading", "1.875"], bus=bus) == 0
+    capsys.readouterr()
+    before = bytes(bus.memory(0x50)[:RECORD_SIZE])
+    assert main(["cal", "ice", "--reading", "1.000"], bus=bus) == 1
+    captured = capsys.readouterr()
+    assert "replacing ice reading 1.8750 C with 1.0000 C" in captured.out
+    assert "aborted" in captured.out
+    assert bytes(bus.memory(0x50)[:RECORD_SIZE]) == before

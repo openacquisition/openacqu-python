@@ -15,6 +15,16 @@ from collections.abc import Sequence
 from typing import Any
 
 from openacqu import Probe, ProbePh1, ProbeTemp1, ProductNumber, __version__
+from openacqu.calibration import (
+    CalibrationRecord,
+    erase_record,
+    format_c,
+    format_unix,
+    read_record,
+    update_boil,
+    update_ice,
+    write_record,
+)
 from openacqu.chips.eeprom_24aa025e48 import (
     DEFAULT_ADDRESS as EEPROM_ADDRESS,
 )
@@ -233,6 +243,33 @@ def _build_parser() -> argparse.ArgumentParser:
 
     temp_sub.add_parser("identify", help="read MCP9600 device ID and revision")
 
+    cal = sub.add_parser("cal", help="thermocouple calibration record in the EEPROM")
+    cal_sub = cal.add_subparsers(dest="cal_command", required=True)
+    cal_sub.add_parser("show", help="show the stored calibration record")
+    cal_ice = cal_sub.add_parser(
+        "ice",
+        help="record an ice-bath point (true temperature defaults to 0 C)",
+    )
+    _add_cal_point_args(cal_ice)
+    cal_boil = cal_sub.add_parser(
+        "boil",
+        help="record a boiling-water point using absolute pressure",
+    )
+    cal_boil.add_argument(
+        "--pressure",
+        type=float,
+        required=True,
+        metavar="KPA",
+        help="absolute station pressure in kPa",
+    )
+    _add_cal_point_args(cal_boil)
+    cal_clear = cal_sub.add_parser("clear", help="erase the 48-byte calibration record")
+    cal_clear.add_argument(
+        "--yes",
+        action="store_true",
+        help="erase without an interactive prompt",
+    )
+
     ph = sub.add_parser(
         "ph",
         help="pH probe AFE / SC18IS606 commands (config only; ADC not wired yet)",
@@ -272,27 +309,65 @@ def _keepalive_arg(args: argparse.Namespace) -> bool | float:
 
 
 _EEPROM_STRESS_WARNING = (
-    "warning: the 24AA025E48 user EEPROM (0x00-0x7F, 128 bytes) will be erased. "
+    "warning: the 24AA025E48 user EEPROM (0x00-0x7F, 128 bytes) will be erased, "
+    "including any stored calibration record. "
     "The factory EUI-48 at 0xFA-0xFF is not modified."
 )
+_CAL_CLEAR_WARNING = (
+    "warning: the calibration record at EEPROM 0x00-0x2F will be erased."
+)
+_CAL_READ_TIMEOUT_S = 2.0
 
 
-def _confirm_eeprom_stress(args: argparse.Namespace) -> bool:
-    """Print the erase warning and require an explicit yes before continuing."""
-    print(_EEPROM_STRESS_WARNING)
+def _add_cal_point_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--true",
+        type=float,
+        default=None,
+        metavar="C",
+        help="bath temperature in C (ice default: 0; boil default: from pressure)",
+    )
+    parser.add_argument(
+        "--reading",
+        type=float,
+        default=None,
+        metavar="C",
+        help="hot-junction reading in C; omit to measure the thermocouple",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="store a point outside the 5 C and 30-110 kPa checks",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="replace an existing point without an interactive prompt",
+    )
+
+
+def _confirm(args: argparse.Namespace, warning: str, refuse: str) -> bool:
+    """Print ``warning`` and require an explicit yes before continuing."""
+    print(warning)
     if args.yes:
         return True
     if not sys.stdin.isatty():
-        print(
-            "error: refusing to erase the EEPROM without --yes",
-            file=sys.stderr,
-        )
+        print(f"error: {refuse}", file=sys.stderr)
         return False
     answer = input("Type yes to continue: ")
     if answer.strip() != "yes":
         print("aborted")
         return False
     return True
+
+
+def _confirm_eeprom_stress(args: argparse.Namespace) -> bool:
+    """Print the erase warning and require an explicit yes before continuing."""
+    return _confirm(
+        args,
+        _EEPROM_STRESS_WARNING,
+        "refusing to erase the EEPROM without --yes",
+    )
 
 
 def _open_probe(args: argparse.Namespace, bus: I2CBus | None) -> Probe:
@@ -306,6 +381,8 @@ def _open_probe(args: argparse.Namespace, bus: I2CBus | None) -> Probe:
     # Core peripherals must not wait on the thermocouple converter. That part
     # can be absent or at another address while the LED or EEPROM is exercised.
     ready_address = {"eeprom": EEPROM_ADDRESS, "led": LED_ADDRESS}.get(args.command)
+    if args.command == "cal" and args.cal_command in {"show", "clear"}:
+        ready_address = EEPROM_ADDRESS
     if bus is None and ready_address is not None:
         interval = keepalive if isinstance(keepalive, float) else None
         bus = open_mcp2221_bus(
@@ -414,6 +491,13 @@ def _run(args: argparse.Namespace, bus: I2CBus | None) -> int:
     if args.command == "eeprom" and args.eeprom_command == "stress":
         if not _confirm_eeprom_stress(args):
             return 1
+    if args.command == "cal" and args.cal_command == "clear":
+        if not _confirm(
+            args,
+            _CAL_CLEAR_WARNING,
+            "refusing to erase the calibration record without --yes",
+        ):
+            return 1
     probe = _open_probe(args, bus)
     try:
         return _dispatch(args, probe)
@@ -450,6 +534,125 @@ def _run_led_cycle(args: argparse.Namespace, probe: Probe) -> int:
     print("off", flush=True)
     time.sleep(args.dwell)
     return 0
+
+
+def _run_cal(args: argparse.Namespace, probe: Probe) -> int:
+    if args.cal_command == "show":
+        return _cal_show(probe)
+    if args.cal_command == "clear":
+        erase_record(probe.eeprom)
+        print("erased")
+        return 0
+    if args.cal_command == "ice":
+        return _cal_store_ice(args, probe)
+    if args.cal_command == "boil":
+        return _cal_store_boil(args, probe)
+    raise AssertionError(f"unhandled cal command: {args.cal_command}")
+
+
+def _cal_show(probe: Probe) -> int:
+    record = read_record(probe.eeprom)
+    if record is None:
+        print("status: uncalibrated")
+        return 0
+    print("status: calibrated" if record.coefficients_valid else "status: incomplete")
+    if record.ice_present:
+        print(
+            f"ice: {format_c(record.ice_reading_mdeg)} C "
+            f"true {format_c(record.ice_true_mdeg)} C "
+            f"at {format_unix(record.ice_at)}"
+        )
+    else:
+        print("ice: absent")
+    if record.boil_present:
+        print(
+            f"boil: {format_c(record.boil_reading_mdeg)} C "
+            f"true {format_c(record.boil_true_mdeg)} C "
+            f"pressure {record.pressure_pa / 1000:.3f} kPa "
+            f"at {format_unix(record.boil_at)}"
+        )
+    else:
+        print("boil: absent")
+    if record.coefficients_valid:
+        print(f"offset: {format_c(record.offset_mdeg)} C")
+        print(f"slope: {record.slope_ppm / 1_000_000:.6f}")
+    else:
+        print("coefficients: absent")
+    return 0
+
+
+def _cal_reading(args: argparse.Namespace, probe: Probe) -> float:
+    if args.reading is not None:
+        return float(args.reading)
+    if not isinstance(probe, ProbeTemp1):
+        raise TypeError("calibration points require ProbeTemp1")
+    thermocouple = probe.thermocouple
+    if thermocouple.open_circuit:
+        raise ValueError("thermocouple input is open; calibration point not stored")
+    return thermocouple.read_hot_junction_c(wait=True, timeout_s=_CAL_READ_TIMEOUT_S)
+
+
+def _cal_store_ice(args: argparse.Namespace, probe: Probe) -> int:
+    reading = _cal_reading(args, probe)
+    true = 0.0 if args.true is None else args.true
+    existing = read_record(probe.eeprom)
+    candidate = update_ice(
+        existing,
+        reading_c=reading,
+        true_c=true,
+        at=int(time.time()),
+        force=args.force,
+    )
+    if existing is not None and existing.ice_present:
+        if not _confirm(
+            args,
+            "warning: replacing ice reading "
+            f"{format_c(existing.ice_reading_mdeg)} C with "
+            f"{format_c(candidate.ice_reading_mdeg)} C",
+            "refusing to replace a calibration point without --yes",
+        ):
+            return 1
+    write_record(probe.eeprom, candidate)
+    print(f"ice: {format_c(candidate.ice_reading_mdeg)} C")
+    print(f"true: {format_c(candidate.ice_true_mdeg)} C")
+    _print_coefficients(candidate, missing="boiling point")
+    return 0
+
+
+def _cal_store_boil(args: argparse.Namespace, probe: Probe) -> int:
+    reading = _cal_reading(args, probe)
+    existing = read_record(probe.eeprom)
+    candidate = update_boil(
+        existing,
+        reading_c=reading,
+        pressure_kpa=args.pressure,
+        true_c=args.true,
+        at=int(time.time()),
+        force=args.force,
+    )
+    if existing is not None and existing.boil_present:
+        if not _confirm(
+            args,
+            "warning: replacing boiling reading "
+            f"{format_c(existing.boil_reading_mdeg)} C with "
+            f"{format_c(candidate.boil_reading_mdeg)} C",
+            "refusing to replace a calibration point without --yes",
+        ):
+            return 1
+    write_record(probe.eeprom, candidate)
+    print(f"boil: {format_c(candidate.boil_reading_mdeg)} C")
+    print(f"true: {format_c(candidate.boil_true_mdeg)} C")
+    print(f"pressure: {candidate.pressure_pa / 1000:.3f} kPa")
+    _print_coefficients(candidate, missing="ice point")
+    return 0
+
+
+def _print_coefficients(record: CalibrationRecord, missing: str) -> None:
+    if record.coefficients_valid:
+        print(f"offset: {format_c(record.offset_mdeg)} C")
+        print(f"slope: {record.slope_ppm / 1_000_000:.6f}")
+        return
+    print(f"coefficients: incomplete ({missing} missing)")
 
 
 def _dispatch(args: argparse.Namespace, probe: Probe) -> int:
@@ -528,6 +731,9 @@ def _dispatch(args: argparse.Namespace, probe: Probe) -> int:
             print(f"passed: {USER_MEMORY_SIZE} random bytes verified, user area erased")
             print(f"eui48 unchanged: {probe.eeprom.eui48_str}")
             return 0
+
+    if cmd == "cal":
+        return _run_cal(args, probe)
 
     if cmd == "temp":
         if not isinstance(probe, ProbeTemp1):

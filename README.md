@@ -46,6 +46,10 @@ openacqu temp type K
 openacqu temp filter 0
 openacqu temp resolution 16
 openacqu temp identify
+openacqu cal show
+openacqu cal ice
+openacqu cal boil --pressure 101.3
+openacqu cal clear
 openacqu eeprom read 0xFA 6
 ```
 
