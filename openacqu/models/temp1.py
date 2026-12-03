@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from openacqu.calibration import (
+    CalibrationCorrupt,
+    CalibrationRecord,
+    apply_hot_junction_c,
+    read_record,
+)
 from openacqu.chips.mcp9600 import DEFAULT_ADDRESS, MCP9600
 from openacqu.models.base import Probe
 from openacqu.product import ProductNumber
@@ -24,6 +30,10 @@ class ProbeTemp1(Probe):
     """Temperature probe built around an MCP9600 thermocouple converter.
 
     Product number on the GPIO expander is ``0x01``.
+
+    Hot-junction helpers apply the EEPROM calibration record when it is
+    complete. The MCP9600 driver itself always returns raw converter values.
+    Cold-junction readings are never corrected.
 
     Parameters
     ----------
@@ -77,6 +87,9 @@ class ProbeTemp1(Probe):
         try:
             super().__init__(bus)
             self.thermocouple = MCP9600(self.bus, address=mcp9600_address)
+            self._calibration: CalibrationRecord | None = None
+            self._calibration_error: CalibrationCorrupt | None = None
+            self.reload_calibration()
             if check_product:
                 self.require_product()
         except Exception:
@@ -86,7 +99,52 @@ class ProbeTemp1(Probe):
                     close()
             raise
 
+    def reload_calibration(self) -> CalibrationRecord | None:
+        """Re-read the EEPROM calibration cache.
+
+        A blank or incomplete record is cached as ``None`` / the incomplete
+        record. A corrupt record is remembered and raised when a calibrated
+        hot-junction reading is requested.
+        """
+        try:
+            self._calibration = read_record(self.eeprom)
+            self._calibration_error = None
+        except CalibrationCorrupt as exc:
+            self._calibration = None
+            self._calibration_error = exc
+        return self._calibration
+
+    @property
+    def calibration(self) -> CalibrationRecord | None:
+        """Cached calibration record, or ``None`` when absent.
+
+        Raises
+        ------
+        CalibrationCorrupt
+            If the EEPROM contains a damaged calibration record.
+        """
+        if self._calibration_error is not None:
+            raise self._calibration_error
+        return self._calibration
+
+    def apply_hot_junction_c(self, reading_c: float, *, raw: bool = False) -> float:
+        """Correct a raw hot-junction reading using the cached calibration."""
+        if raw:
+            return reading_c
+        return apply_hot_junction_c(self.calibration, reading_c)
+
+    def read_hot_junction_c(
+        self,
+        *,
+        wait: bool = True,
+        timeout_s: float = 1.0,
+        raw: bool = False,
+    ) -> float:
+        """Read hot-junction °C, applying calibration unless ``raw`` is set."""
+        reading = self.thermocouple.read_hot_junction_c(wait=wait, timeout_s=timeout_s)
+        return self.apply_hot_junction_c(reading, raw=raw)
+
     @property
     def temperature_c(self) -> float:
-        """Hot-junction temperature in °C (common-case convenience)."""
-        return self.thermocouple.hot_junction_c
+        """Calibrated hot-junction temperature in °C when a fit is present."""
+        return self.read_hot_junction_c(wait=False, raw=False)

@@ -40,7 +40,9 @@ openacqu led color orange --brightness 0.5
 openacqu led colors
 openacqu led off
 openacqu temp read
+openacqu temp read --raw
 openacqu temp stream
+openacqu temp stream --raw
 openacqu temp status
 openacqu temp type K
 openacqu temp filter 0

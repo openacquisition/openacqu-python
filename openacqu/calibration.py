@@ -236,6 +236,21 @@ def erase_record(eeprom: EEPROM24AA025E48) -> None:
     eeprom.write(RECORD_OFFSET, bytes([0xFF]) * RECORD_SIZE)
 
 
+def apply_hot_junction_c(record: CalibrationRecord | None, reading_c: float) -> float:
+    """Apply a complete calibration to a raw hot-junction reading.
+
+    Missing or incomplete records leave ``reading_c`` unchanged. Cold-junction
+    temperatures must not be passed through this helper.
+    """
+    if record is None or not record.coefficients_valid:
+        return reading_c
+    reading_mdeg = c_to_mdeg(reading_c)
+    corrected_mdeg = record.offset_mdeg + _div_round(
+        record.slope_ppm * reading_mdeg, _PPM
+    )
+    return corrected_mdeg / 1000.0
+
+
 def update_ice(
     existing: CalibrationRecord | None,
     *,

@@ -207,6 +207,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="seconds to wait for a conversion (default: 1.0)",
     )
+    temp_read.add_argument(
+        "--raw",
+        action="store_true",
+        help="print the MCP9600 reading without EEPROM calibration",
+    )
     temp_stream = temp_sub.add_parser(
         "stream",
         help="print hot-junction temperature until interrupted",
@@ -217,6 +222,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=0.5,
         metavar="SECONDS",
         help="seconds between samples (default: 0.5)",
+    )
+    temp_stream.add_argument(
+        "--raw",
+        action="store_true",
+        help="print the MCP9600 reading without EEPROM calibration",
     )
     temp_sub.add_parser("cold", help="read cold-junction (ambient) temperature")
     temp_sub.add_parser("status", help="show ready / open-circuit status flags")
@@ -511,7 +521,8 @@ def _run_temp_stream(args: argparse.Namespace, probe: ProbeTemp1) -> int:
         raise ValueError("period must be > 0")
     try:
         while True:
-            print(f"{probe.thermocouple.hot_junction_c:.4f}", flush=True)
+            value = probe.read_hot_junction_c(wait=False, raw=args.raw)
+            print(f"{value:.4f}", flush=True)
             time.sleep(args.period)
     except KeyboardInterrupt:
         return 0
@@ -541,6 +552,8 @@ def _run_cal(args: argparse.Namespace, probe: Probe) -> int:
         return _cal_show(probe)
     if args.cal_command == "clear":
         erase_record(probe.eeprom)
+        if isinstance(probe, ProbeTemp1):
+            probe.reload_calibration()
         print("erased")
         return 0
     if args.cal_command == "ice":
@@ -613,6 +626,8 @@ def _cal_store_ice(args: argparse.Namespace, probe: Probe) -> int:
         ):
             return 1
     write_record(probe.eeprom, candidate)
+    if isinstance(probe, ProbeTemp1):
+        probe.reload_calibration()
     print(f"ice: {format_c(candidate.ice_reading_mdeg)} C")
     print(f"true: {format_c(candidate.ice_true_mdeg)} C")
     _print_coefficients(candidate, missing="boiling point")
@@ -640,6 +655,8 @@ def _cal_store_boil(args: argparse.Namespace, probe: Probe) -> int:
         ):
             return 1
     write_record(probe.eeprom, candidate)
+    if isinstance(probe, ProbeTemp1):
+        probe.reload_calibration()
     print(f"boil: {format_c(candidate.boil_reading_mdeg)} C")
     print(f"true: {format_c(candidate.boil_true_mdeg)} C")
     print(f"pressure: {candidate.pressure_pa / 1000:.3f} kPa")
@@ -728,6 +745,8 @@ def _dispatch(args: argparse.Namespace, probe: Probe) -> int:
             print(f"seed:  {seed}")
             print(f"eui48: {eui}")
             probe.eeprom.stress_user(pattern)
+            if isinstance(probe, ProbeTemp1):
+                probe.reload_calibration()
             print(f"passed: {USER_MEMORY_SIZE} random bytes verified, user area erased")
             print(f"eui48 unchanged: {probe.eeprom.eui48_str}")
             return 0
@@ -740,7 +759,11 @@ def _dispatch(args: argparse.Namespace, probe: Probe) -> int:
             raise TypeError("temp commands require ProbeTemp1")
         tc = probe.thermocouple
         if args.temp_command == "read":
-            value = tc.read_hot_junction_c(wait=not args.no_wait, timeout_s=args.timeout)
+            value = probe.read_hot_junction_c(
+                wait=not args.no_wait,
+                timeout_s=args.timeout,
+                raw=args.raw,
+            )
             print(f"{value:.4f}")
             return 0
         if args.temp_command == "stream":

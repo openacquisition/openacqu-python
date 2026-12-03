@@ -2,7 +2,17 @@
 
 from __future__ import annotations
 
-from openacqu.calibration import RECORD_SIZE, format_unix, read_record
+import pytest
+
+from openacqu.calibration import (
+    RECORD_SIZE,
+    format_unix,
+    pack,
+    read_record,
+    update_boil,
+    update_ice,
+    write_record,
+)
 from openacqu.chips.eeprom_24aa025e48 import EUI48_OFFSET, USER_MEMORY_SIZE, EEPROM24AA025E48
 from openacqu.chips.lp5817 import LP5817
 from openacqu.colors import INDICATOR_COLORS, indicator_pwm
@@ -86,6 +96,38 @@ def test_cli_temp_stream_period(capsys, monkeypatch) -> None:
     capsys.readouterr()
     assert main(["temp", "stream", "--period", "0"], bus=bus) == 1
     assert "period must be > 0" in capsys.readouterr().err
+
+
+def test_cli_temp_read_applies_calibration(capsys, monkeypatch) -> None:
+    monkeypatch.setattr(EEPROM24AA025E48, "write_cycle_s", 0)
+    bus = _bus_with_temp_probe()
+    write_record(
+        EEPROM24AA025E48(bus),
+        update_boil(
+            update_ice(None, reading_c=1.875, true_c=0.0, at=1, force=False),
+            reading_c=100.0,
+            pressure_kpa=101.325,
+            true_c=100.0,
+            at=2,
+            force=False,
+        ),
+    )
+    bus.memory(MCP_ADDR)[0x00:0x02] = bytes([0x00, 0x1E])  # 1.875 °C
+
+    assert main(["temp", "read", "--no-wait"], bus=bus) == 0
+    assert float(capsys.readouterr().out.strip()) == pytest.approx(0.0, abs=0.001)
+    assert main(["temp", "read", "--no-wait", "--raw"], bus=bus) == 0
+    assert capsys.readouterr().out.strip() == "1.8750"
+    assert main(["temp", "cold"], bus=bus) == 0
+    assert capsys.readouterr().out.strip() == "4.0000"
+
+    raw = bytearray(pack(read_record(EEPROM24AA025E48(bus))))
+    raw[8] ^= 0xFF
+    bus.memory(0x50)[:RECORD_SIZE] = raw
+    assert main(["temp", "read", "--no-wait"], bus=bus) == 1
+    assert "cal clear" in capsys.readouterr().err
+    assert main(["temp", "read", "--no-wait", "--raw"], bus=bus) == 0
+    assert capsys.readouterr().out.strip() == "1.8750"
 
 
 def test_cli_led_and_identify(capsys) -> None:

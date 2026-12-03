@@ -9,6 +9,7 @@ from openacqu.calibration import (
     FLAG_COEFFICIENTS,
     FLAG_ICE,
     CalibrationCorrupt,
+    apply_hot_junction_c,
     boiling_point_c,
     crc16_ccitt_false,
     format_unix,
@@ -132,3 +133,19 @@ def test_short_span_is_refused_with_force() -> None:
 
 def test_format_unix_epoch() -> None:
     assert format_unix(0) == "1970-01-01T00:00:00Z"
+
+
+def test_apply_hot_junction_uses_coefficients() -> None:
+    record = update_boil(
+        update_ice(None, reading_c=1.875, true_c=0.0, at=1, force=False),
+        reading_c=100.0,
+        pressure_kpa=101.325,
+        true_c=100.0,
+        at=2,
+        force=False,
+    )
+    assert apply_hot_junction_c(None, 1.875) == 1.875
+    assert apply_hot_junction_c(record, 1.875) == pytest.approx(0.0, abs=0.001)
+    assert apply_hot_junction_c(record, 100.0) == pytest.approx(100.0, abs=0.001)
+    incomplete = update_ice(None, reading_c=1.875, true_c=0.0, at=1, force=False)
+    assert apply_hot_junction_c(incomplete, 1.875) == 1.875
